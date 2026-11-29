@@ -249,6 +249,47 @@ whatever its own score. Ownership is read from the metagraph, falling back to
 `POST /v2/owner-map`; if neither resolves, the deduplication is skipped for that
 round rather than guessing.
 
+**Second incentive mechanism (IM2).** Everything above is IM1 (mechanism 0)
+and is unchanged. SN107 also runs IM2 (mechanism 1), which pays the app
+miners' treasury: after each round's IM1 weights, the validator looks up the
+UID holding the treasury hotkey and sets 100% of its mechanism-1 weight on it.
+
+The treasury comes from this round's `/scoring/network-config`
+(`resolve_im2_target` in `utils/im2_weights.py`):
+
+- When the config has an `incentive_mechanisms` list, that list is
+  authoritative. The first entry with `mechid` 1 (an integer) describes IM2.
+  No such entry, or a `policy` other than `"treasury"`, means burn. Otherwise
+  the entry's `treasury_hotkey` is paid, and an entry without one means burn:
+  the top-level field and the code default are not used in its place.
+- A config without that list (a platform older than IM2) uses the top-level
+  `app_miners_treasury_hotkey`, else the code default.
+- With no config this round (platform unreachable), the code default
+  applies. A config cached by an earlier round is never used.
+
+The code default `DEFAULT_APP_MINERS_TREASURY_HOTKEY` is
+`5HNbdVqdpaNLnN8ee7btMR1dgvUSPN8nTTMAPLUZVEQwJY7c`, the confirmed IM2 treasury
+(SN107 UID 21 when it was set), looked up by hotkey every round.
+
+If the resolved hotkey is unset, not registered on the subnet (for example
+after deregistration), or is the validator's own UID, the 100% is burned
+instead. A burn always goes to the UID that currently holds the subnet owner's hotkey, taken from the same metagraph sync as the UID list: the chain burns incentive only on keys the owner controls, so weight on any other UID would pay that account. A platform `burn_uid` that points elsewhere is ignored with a warning, and if the owner's hotkey cannot be found the validator skips IM2 for that round rather than burn to an unverified UID. IM2 makes one submission attempt per round; a failed attempt is not retried, and the next round resolves the recipient afresh. IM2 is skipped until the chain runs at least two
+mechanisms. It is also skipped, leaving the vector
+already on chain in place, when the metagraph sync fails or when mechanism 1
+was set less than the weights rate limit ago. Only mechanisms 0 and 1 are
+handled: a chain running more gets a warning each round and no weights for
+mechanisms 2 and above. IM2 is independent of IM1: it never changes IM1's
+weights or whether a round counts as finalized, and it posts no weight history
+to the platform. Code in `Validator._set_im2_weights` and
+`utils/im2_weights.py`.
+
+Each IM2 vector is logged with where its target came from, for example
+`IM2: 100% -> uid 21 (treasury 5HNbdVqdpaNL...) [platform]`, and every burn
+is a warning, `IM2: burn 100% -> uid N (...) [source]`.
+
+The emission split between IM1 and IM2 is set on chain by the subnet owner. The chain resets it
+to even on any change of the mechanism count, so the owner must set it again after one.
+
 ## Requirements
 
 ### Both Need

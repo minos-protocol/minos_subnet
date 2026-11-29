@@ -153,7 +153,8 @@ while True:
         weights = compute_weights()             # winner-heavy pruning dust
         submit_weight_history(weights)          # platform dashboard/audit
         if registered_on_subnet:
-            set_weights_on_chain(weights)       # Bittensor chain write
+            set_weights_on_chain(weights)       # Bittensor chain write (IM1, mechanism 0)
+            set_im2_weights()                   # IM2, mechanism 1: 100% treasury or burn
     sleep(query_interval)
 ```
 
@@ -185,6 +186,38 @@ SNP/INDEL weighting is truth-count-proportional: `(f1_snp x truth_total_snp + f1
 - Miners below the participation threshold receive 0 weight
 - Reward parameters come from `/scoring/network-config` — read the live values there. The shape is winner-heavy: the highest-scoring eligible current-round miner receives the `winner_weight` share, eligible ranks #2 through `dust_top_n` split the remainder as ranked pruning dust with `dust_decay` geometric decay, and `burn_rate` (plus any weight that cannot be assigned to an eligible miner) goes to burn
 - Close current-round ties use deterministic submission/canonical-ranking signals so validators converge on the same winner
+
+### 5.3 Second incentive mechanism (IM2)
+
+SN107 runs two incentive mechanisms. They share one UID table, but each has its own weights and its own weight rate limit, so a validator submits one vector per mechanism. Section 5.2 is IM1 (mechanism 0) and is unchanged.
+
+IM2 (mechanism 1) pays the app miners' treasury. Right after IM1, the validator resolves IM2's treasury hotkey from this round's `/scoring/network-config` (`resolve_im2_target` in `utils/im2_weights.py`), syncs the metagraph, finds the UID holding the hotkey, and sets 100% of its mechanism-1 weight on that UID. A config cached from an earlier round is never used.
+
+Where the treasury comes from:
+
+- **The platform's `incentive_mechanisms` block is authoritative.** When the config carries that list, the first entry whose `mechid` is the integer 1 describes IM2. No such entry means burn. A `policy` other than `"treasury"` means burn. Otherwise the entry's `treasury_hotkey` is paid, and an entry without one means burn: neither the top-level `app_miners_treasury_hotkey` nor the code default stands in for a treasury the platform left out.
+- **A platform older than IM2** (a config without the list): the top-level `app_miners_treasury_hotkey` when set, else the code default
+- **No config this round** (platform unreachable): the code default
+
+The code default, `DEFAULT_APP_MINERS_TREASURY_HOTKEY`, is `5HNbdVqdpaNLnN8ee7btMR1dgvUSPN8nTTMAPLUZVEQwJY7c`, the confirmed IM2 treasury (SN107 UID 21 when it was set). Like any treasury it is looked up by hotkey every round, never pinned to a UID.
+
+When the resolved hotkey is unset, not registered on the subnet, or is the validator's own UID, the 100% is burned. A burn always goes to the UID that currently holds the subnet owner's hotkey, taken from the same metagraph sync as the UID list: the chain burns incentive only on keys the owner controls, so weight on any other UID would pay that account. A platform `burn_uid` that points elsewhere is ignored with a warning, and if the owner's hotkey cannot be found the validator skips IM2 for that round rather than burn to an unverified UID. IM2 makes one submission attempt per round; a failed attempt is not retried, and the next round resolves the recipient afresh.
+
+- IM2 runs whatever IM1 returned, and never changes IM1's weights or whether the round is finalized and retried
+- It is skipped while the chain's mechanism count is below 2, when the validator is unregistered, or when a burn is needed and the subnet owner's hotkey is not in the metagraph
+- It is also skipped, leaving the vector already on chain in place, when the metagraph sync fails (a UID from the last good view may have changed hands since) and when mechanism 1 was set less than the weights rate limit ago (the vector does not depend on the round, so it is not waited out)
+- Only mechanisms 0 and 1 are handled. If the chain runs more than two, the validator logs a warning each round and submits nothing for mechanisms 2 and above
+- No weight history is posted to the platform for IM2
+- The SDK's `Subtensor.set_weights` is not used for mechanism 1: its rate-limit pre-check reads mechanism 0's `LastUpdate`, so straight after IM1 it would skip IM2 every round. `utils/bt_compat.py` calls the SDK's weight extrinsic directly with `mechid=1`, after a per-mechanism `LastUpdate` pre-check
+
+Validators log a payment as `IM2: 100% -> uid N (treasury ...) [source]` and every burn as a warning, `IM2: burn 100% -> uid N (reason) [source]`. The source is `platform`, `platform: IM2 not defined`, `platform: policy '...'`, `platform (top-level field)`, `code default (platform has no incentive_mechanisms)` or `code default (network config unavailable)`.
+
+Rollout order (completed 2026-11-29):
+
+1. Deploy the validator. While the chain runs one mechanism it skips IM2, so it can go out first
+2. The platform publishes the `incentive_mechanisms` block with the IM2 treasury. Check that the treasury hotkey is registered on the subnet
+3. The subnet owner raises `MechanismCount` to 2. Upgraded validators start setting IM2 on their next round
+4. The owner then sets the emission split between the mechanisms. The chain resets the split to even on any change of the mechanism count, so set it after the count, and again after any later count change.
 
 ---
 
@@ -220,6 +253,7 @@ minos_subnet/
 ├── utils/
 │   ├── scoring.py         # hap.py Docker runner + AdvancedScorer
 │   ├── weight_tracking.py # Round score tracker + winner-heavy pruning dust weights
+│   ├── im2_weights.py     # IM2 (mechanism 1) weights: treasury UID, else burn to the owner's UID
 │   ├── platform_client.py # Authenticated API client (miner + validator)
 │   ├── subset_scoring.py  # Subset scoring helpers (assignments, deadlines)
 │   ├── config_loader.py   # Tool config file parser

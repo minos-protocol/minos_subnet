@@ -68,6 +68,8 @@ The AdvancedScorer outputs a raw score on a 0–100 scale. Validators normalize 
 
 **After eligibility:** **winner-heavy with pruning dust** among eligible miners — rank #1 gets the `winner_weight` share and eligible ranks #2 through `dust_top_n` split the remainder with geometric (`dust_decay`) decay; `burn_rate` goes to burn. Ineligible miners and ranks below the dust cutoff get 0. (Read the live values from `/scoring/network-config`.)
 
+Miner weights are IM1 (mechanism 0). SN107 also runs IM2, the app miners' treasury, which miners do not compete for. Nothing about scoring or ranking changes because of it.
+
 Consistency matters as much as peak performance.
 
 ### Why Is My Weight 0?

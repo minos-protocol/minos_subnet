@@ -9,6 +9,12 @@ target's parameters and passing only what it accepts, never by broadly catching
 exceptions — a real runtime failure (network error, bad weights, ...) must still
 propagate rather than be read as a version mismatch.
 
+MECHANISMS. A subnet can run several incentive mechanisms, each with its own
+weights and its own rate limit. ``mechid`` is the one argument the kwarg
+filtering must never drop: weights meant for mechanism 1 that arrive without it
+are set on mechanism 0 and overwrite that vector, so a target that cannot take
+it raises instead. Mechanism 0 keeps the exact calls this module always made.
+
 NOT 11.x. bittensor 11 replaced the method-per-operation API with a compose /
 execute builder: Subtensor has no transfer, set_weights, metagraph,
 get_hotkey_owner or set_commitment, and operations are top-level classes
@@ -181,12 +187,72 @@ def commit_reveal_enabled(subtensor, netuid: int) -> Optional[bool]:
     return fn(netuid) if callable(fn) else None
 
 
-def blocks_since_last_update(subtensor, netuid: int, uid: int) -> Optional[int]:
-    fn = getattr(subtensor, "blocks_since_last_update", None)
-    return _call_accepted(fn, netuid=netuid, uid=uid) if callable(fn) else None
+def get_mechanism_count(subtensor, netuid: int) -> Optional[int]:
+    """How many incentive mechanisms the subnet currently runs, or None.
+
+    None means this SDK cannot say, not that there is one: callers gating a
+    mechanism > 0 on this must treat None as "not live". 10.3 itself answers 1
+    when the chain has no MechanismCountCurrent storage at all.
+    """
+    fn = getattr(subtensor, "get_mechanism_count", None)
+    return _call_accepted(fn, netuid=netuid) if callable(fn) else None
+
+
+def blocks_since_last_update(
+    subtensor, netuid: int, uid: int, mechid: int = 0
+) -> Optional[int]:
+    """Blocks since ``uid`` last set weights on mechanism ``mechid``, or None.
+
+    Mechanism 0 is the SDK's own ``blocks_since_last_update``, unchanged.
+
+    Any other mechanism is read here instead, because the SDK's method has no
+    mechanism parameter: it always reads ``LastUpdate[netuid]``, which is
+    mechanism 0. Passing it the mechanism's storage index as the netuid does not
+    work either -- that index is not a subnet, so its hyperparameter lookup
+    returns None and the method asserts. The chain keys each mechanism's
+    LastUpdate by ``get_mechid_storage_index(netuid, mechid)`` (mechid * 4096 +
+    netuid), and rate-limits each mechanism on its own slot, so this reads that
+    slot directly. Mechanism 0's value must never stand in for it: right after
+    an IM1 submission it would report every other mechanism as rate-limited.
+
+    Returns None whenever the slot cannot be read -- the SDK lacks the index
+    helper or ``query_subtensor``, the read fails, the slot is empty (the
+    mechanism does not exist yet, or nobody has set weights on it), or ``uid``
+    is past its end. The value only feeds a pre-check that the chain enforces
+    anyway, so not knowing costs at most one rejected submission. A stored 0
+    (never set) gives the full block height, exactly as the SDK reports it for
+    mechanism 0, which passes any rate limit.
+    """
+    if not mechid:
+        fn = getattr(subtensor, "blocks_since_last_update", None)
+        return _call_accepted(fn, netuid=netuid, uid=uid) if callable(fn) else None
+
+    try:
+        from bittensor.utils import get_mechid_storage_index
+    except ImportError:
+        return None
+    query = getattr(subtensor, "query_subtensor", None)
+    if not callable(query):
+        return None
+    try:
+        index = get_mechid_storage_index(netuid=netuid, mechid=mechid)
+        block = current_block(subtensor)
+        result = _call_accepted(query, name="LastUpdate", params=[index])
+        values = getattr(result, "value", result)
+        if block is None or not values or not 0 <= uid < len(values):
+            return None
+        return int(block) - int(values[uid])
+    except Exception as e:  # noqa: BLE001 - a pre-check read; the chain enforces the limit
+        logging.warning(
+            f"bt_compat: could not read LastUpdate for mechanism {mechid}: "
+            f"{type(e).__name__}: {e}"
+        )
+        return None
 
 
 def weights_rate_limit(subtensor, netuid: int) -> Optional[int]:
+    # One hyperparameter for the whole subnet: the chain reads it with the plain
+    # netuid for every mechanism.
     fn = getattr(subtensor, "weights_rate_limit", None)
     return _call_accepted(fn, netuid=netuid) if callable(fn) else None
 
@@ -202,22 +268,180 @@ def set_weights(
     wait_for_inclusion: bool = True,
     wait_for_finalization: bool = False,
     version_key: int = 0,
+    mechid: int = 0,
 ) -> Tuple[bool, str]:
-    """Set weights and normalize the result to ``(success, message)``.
+    """Set weights on mechanism ``mechid`` and normalize the result to
+    ``(success, message)``.
 
     10.3 returns ``(success, msg)``; some builds return an object with
     ``.success`` or a bare bool — normalized here so callers keep unpacking.
+
+    Mechanism 0 makes exactly the call this always made, with no ``mechid``
+    argument, so the SDK applies its own default of 0.
+
+    Any other mechanism must never lose its ``mechid``. _call_accepted drops
+    arguments a target does not declare, and a dropped mechid is not a version
+    difference to absorb: the weights would land on mechanism 0 and overwrite
+    the IM1 vector. A target that cannot take it raises instead.
+
+    The SDK's own ``Subtensor.set_weights`` is not used for mechanism > 0. It
+    gates every attempt on ``blocks_since_last_update(netuid, uid) >
+    weights_rate_limit(netuid)``, and that read is mechanism 0's LastUpdate. So
+    straight after an IM1 submission it decides the rate limit has not passed,
+    makes zero attempts and returns ``success=False`` with no message -- every
+    round, with nothing sent. The chain rate-limits each mechanism separately,
+    so the SDK's weight extrinsic is called directly instead, which is what
+    ``set_weights`` itself calls once its pre-check passes. The caller does the
+    per-mechanism pre-check (blocks_since_last_update(..., mechid=)).
+    Recognised by the method's identity rather than a version string, so any
+    other set_weights -- a subclass override, a double -- is called as is.
     """
-    result = _call_accepted(
-        subtensor.set_weights,
+    if not mechid:
+        result = _call_accepted(
+            subtensor.set_weights,
+            wallet=wallet,
+            netuid=netuid,
+            uids=uids,
+            weights=weights,
+            wait_for_inclusion=wait_for_inclusion,
+            wait_for_finalization=wait_for_finalization,
+            version_key=version_key,
+        )
+    elif _is_sdk_set_weights(subtensor):
+        result = _set_mechanism_weights_extrinsic(
+            subtensor,
+            wallet=wallet,
+            netuid=netuid,
+            mechid=mechid,
+            uids=uids,
+            weights=weights,
+            wait_for_inclusion=wait_for_inclusion,
+            wait_for_finalization=wait_for_finalization,
+            version_key=version_key,
+        )
+    else:
+        _require_parameter(subtensor.set_weights, "mechid", "set_weights")
+        result = _call_accepted(
+            subtensor.set_weights,
+            wallet=wallet,
+            netuid=netuid,
+            uids=uids,
+            weights=weights,
+            wait_for_inclusion=wait_for_inclusion,
+            wait_for_finalization=wait_for_finalization,
+            version_key=version_key,
+            mechid=mechid,
+        )
+    return _normalize_weights_result(result)
+
+
+def _require_parameter(func, name: str, label: str) -> None:
+    """Raise unless ``func`` would receive ``name`` through _call_accepted.
+
+    A target with no introspectable signature receives every kwarg, so it is
+    not refused here; if it cannot take the argument it raises TypeError itself
+    rather than silently dropping it.
+    """
+    try:
+        params = inspect.signature(func).parameters
+    except (ValueError, TypeError):
+        return
+    if name in params or any(p.kind is p.VAR_KEYWORD for p in params.values()):
+        return
+    raise RuntimeError(
+        f"bittensor {getattr(bt, '__version__', 'unknown')}: {label}() does not "
+        f"accept '{name}'; refusing to submit, because without it the weights "
+        f"would be set on mechanism 0 and overwrite the IM1 vector"
+    )
+
+
+def _is_sdk_set_weights(subtensor) -> bool:
+    """Whether ``subtensor.set_weights`` is the SDK's own implementation.
+
+    Identified by where the bound function is defined, so a patched class
+    attribute, an instance override or a subclass that redefines set_weights is
+    not mistaken for it.
+    """
+    fn = getattr(getattr(subtensor, "set_weights", None), "__func__", None)
+    return (
+        fn is not None
+        and getattr(fn, "__module__", None) == "bittensor.core.subtensor"
+        and getattr(fn, "__qualname__", None) == "Subtensor.set_weights"
+    )
+
+
+def _set_mechanism_weights_extrinsic(
+    subtensor,
+    *,
+    wallet,
+    netuid: int,
+    mechid: int,
+    uids,
+    weights,
+    wait_for_inclusion: bool,
+    wait_for_finalization: bool,
+    version_key: int,
+) -> Any:
+    """One submission on mechanism ``mechid`` through the SDK's weight extrinsic.
+
+    The same extrinsic and the same arguments ``Subtensor.set_weights`` uses
+    once its pre-check passes: the timelocked commit (commit-reveal v4) when the
+    subnet has commit-reveal on, a plain mechanism set otherwise. Only the
+    mechanism-0 pre-check and the SDK's own attempt loop are left out; the
+    caller retries. ``period`` is passed explicitly because the extrinsics
+    default it to None, while set_weights passes the SDK's DEFAULT_PERIOD.
+    """
+    try:
+        from bittensor.core.extrinsics import weights as _weights_extrinsics
+    except ImportError as e:
+        raise RuntimeError(
+            f"bittensor {getattr(bt, '__version__', 'unknown')} has no weights "
+            f"extrinsic module; cannot set weights on mechanism {mechid}"
+        ) from e
+    try:
+        from bittensor.core.settings import DEFAULT_PERIOD as period
+    except ImportError:
+        period = 128  # the 10.3 value of DEFAULT_PERIOD
+
+    # Fail closed on an unknown mode: committing on a subnet that expects plain
+    # sets, or the reverse, is rejected by the chain.
+    enabled = commit_reveal_enabled(subtensor, netuid)
+    if enabled is None:
+        raise RuntimeError(
+            f"cannot read commit-reveal status for netuid {netuid}; refusing to "
+            f"guess how to submit mechanism {mechid} weights"
+        )
+
+    kwargs = dict(
+        subtensor=subtensor,
         wallet=wallet,
         netuid=netuid,
+        mechid=mechid,
         uids=uids,
         weights=weights,
+        version_key=version_key,
+        period=period,
         wait_for_inclusion=wait_for_inclusion,
         wait_for_finalization=wait_for_finalization,
-        version_key=version_key,
     )
+    if enabled:
+        fn = getattr(_weights_extrinsics, "commit_timelocked_weights_extrinsic", None)
+        label = "commit_timelocked_weights_extrinsic"
+        # set_weights' own defaults for these two.
+        kwargs.update(block_time=12.0, commit_reveal_version=4)
+    else:
+        fn = getattr(_weights_extrinsics, "set_weights_extrinsic", None)
+        label = "set_weights_extrinsic"
+    if not callable(fn):
+        raise RuntimeError(
+            f"bittensor {getattr(bt, '__version__', 'unknown')} has no {label}; "
+            f"cannot set weights on mechanism {mechid}"
+        )
+    _require_parameter(fn, "mechid", label)
+    return _call_accepted(fn, **kwargs)
+
+
+def _normalize_weights_result(result: Any) -> Tuple[bool, str]:
     if isinstance(result, tuple) and len(result) == 2:
         return bool(result[0]), str(result[1])
     if hasattr(result, "success"):
