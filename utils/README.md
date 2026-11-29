@@ -90,6 +90,24 @@ weights = tracker.get_winner_heavy_pruning_dust_weights(
 3. **Winner-Heavy Pruning Dust:** eligible rank #1 gets winner weight, ranks #2-#`dust_top_n` (currently #20) split dust.
 4. **Burn Remainder:** validator sends unallocated weight to the burn UID.
 
+This is IM1 (mechanism 0). IM2 (mechanism 1) is decided separately by `im2_weights.py`.
+
+### IM2 Weights (im2_weights.py)
+
+**Purpose:** Decides the IM2 (mechanism 1) vector: 100% to the UID holding the app miners' treasury hotkey, else 100% to the UID holding the subnet owner's hotkey (a burn). Pure: no chain or platform calls.
+
+```python
+from utils.im2_weights import resolve_im2_target, resolve_burn_uid, build_im2_plan
+
+target = resolve_im2_target(network_cfg)                     # treasury hotkey from /scoring/network-config
+burn_uid = resolve_burn_uid(metagraph_hotkeys, metagraph_owner_hotkey)  # owner's UID, same sync as the hotkeys
+plan = build_im2_plan(metagraph_hotkeys, target.treasury_hotkey,
+                      own_uid=my_uid, burn_uid=burn_uid)
+# plan.uids == (21,), plan.weights == (1.0,), plan.target == "treasury"   (or "burn" -> owner's UID)
+```
+
+The platform's `incentive_mechanisms` block is authoritative; `DEFAULT_APP_MINERS_TREASURY_HOTKEY` is used only when the platform does not publish one or is unreachable. `bt_compat.set_weights(..., mechid=1)` submits it on mechanism 1 and never lets the `mechid` be dropped.
+
 ### 3. File Utils (file_utils.py)
 
 **Purpose:** Downloads and manages genomic data files.

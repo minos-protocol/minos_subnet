@@ -27,7 +27,7 @@ from neurons import __SPEC_VERSION__, safe_chrom
 
 # Bittensor SDK compatibility — importing utils.bt_compat restores the
 # lowercase bt.subtensor/wallet/config aliases and supplies the wrappers used below.
-from utils import bt_compat, reward_normalization
+from utils import bt_compat, im2_weights, reward_normalization
 
 from base import GENOMICS_CONFIG, VALIDATOR_CONFIG, is_docker_available, require_docker, BASE_DIR
 from utils import (
@@ -268,6 +268,10 @@ class Validator:
         hotkeys = list(_hotkeys) if _hotkeys is not None else []
         _permits = getattr(self.metagraph, "validator_permit", None)
         permits = list(_permits) if _permits is not None else []
+        # The subnet owner's hotkey, from the same sync as the UID list, so a
+        # burn recipient is resolved against the same view as everything else.
+        _owner_hotkey = getattr(self.metagraph, "owner_hotkey", None)
+        owner_hotkey = _owner_hotkey if isinstance(_owner_hotkey, str) and _owner_hotkey else None
 
         # need_owners=False skips the platform fallback below: ownership is
         # only read when reward normalization is on, and the fallback is a
@@ -302,7 +306,7 @@ class Validator:
                 )
 
         return {"hotkeys": hotkeys, "permits": permits, "owners": owners,
-                "synced": synced}
+                "synced": synced, "owner_hotkey": owner_hotkey}
 
     def _adopt_round_pin(self, round_id: str, pinned: Optional[str]) -> None:
         """Record the version the platform pinned on this round.
@@ -1537,8 +1541,11 @@ class Validator:
                 # Kept so _scoring_version can read the advertised formula. It
                 # is only ever REPLACED on a successful fetch, so a failed one
                 # leaves the last good config in place rather than clearing it.
+                # Tagged with the round so IM2 can tell this round's config
+                # from a last good one left over from an earlier round.
                 if isinstance(network_cfg, dict):
                     self._last_network_config = network_cfg
+                    self._network_config_round = round_id
                 if isinstance(network_cfg, dict):
                     platform_grace = int(
                         network_cfg.get("score_grace_seconds", score_grace_seconds)
@@ -1689,6 +1696,17 @@ class Validator:
 
         # --- Step 5: Set chain weights ---
         weights_finalized = await self._set_weights_after_round(round_id, submission_times)
+        # IM2 (mechanism 1) runs whatever IM1 returned: its vector does not
+        # depend on this round's scores, so a failed IM1 is no reason to skip
+        # it. It never decides the round's outcome either -- the return value
+        # and the retry below are IM1's alone, exactly as before IM2 existed.
+        try:
+            await self._set_im2_weights(round_id)
+        except Exception as exc:  # noqa: BLE001 - IM2 must never affect IM1
+            bt.logging.error(
+                f"Round {round_id}: IM2 weight submission raised ({exc}); "
+                f"IM1 result unaffected"
+            )
         if not weights_finalized:
             bt.logging.error(
                 f"Round {round_id}: weight finalization failed; round will be retried"
@@ -1943,6 +1961,7 @@ class Validator:
             network_cfg = await self.platform_client.get_network_config()
             if isinstance(network_cfg, dict):
                 self._last_network_config = network_cfg
+                self._network_config_round = round_id  # read by _set_im2_weights
             required_policy_fields = {
                 "burn_rate",
                 "burn_uid",
@@ -2406,6 +2425,261 @@ class Validator:
             bt.logging.error(traceback.format_exc())
             return False
 
+    async def _set_im2_weights(self, round_id: str) -> bool:
+        """Set the IM2 (mechanism 1) vector: 100% to the app miners' treasury.
+
+        The treasury and burn UID come from ``im2_weights.resolve_im2_target``
+        on this round's network config: the platform's
+        ``incentive_mechanisms`` block when it publishes one (authoritative,
+        including when it says burn), else the pre-IM2 top-level
+        ``app_miners_treasury_hotkey``, else the code default. The treasury is
+        the UID currently holding that hotkey. When none is resolved, it is not
+        registered on the subnet, or it is this validator, the whole vector
+        goes to the UID holding the subnet owner's hotkey, taken from the same
+        metagraph sync as the UID list; a configured burn UID is never trusted,
+        because weight on any UID the owner does not control would pay that
+        account. One submission attempt per round: a retry could reuse a UID
+        that changed hands. See
+        utils.im2_weights for the rules.
+
+        Only mechanisms 0 (IM1, elsewhere) and 1 (here) are handled. A chain
+        running more logs a warning and gets nothing for the others.
+
+        Independent of IM1 by construction: it reads no scores, posts no
+        telemetry (the platform has no IM2 history API), and submits on its own
+        mechanism with its own rate-limit slot. Returns whether the vector was
+        submitted; never raises, so the caller's IM1 outcome cannot be changed
+        by anything here.
+
+        Skips, returning False, when:
+
+        * this validator is not registered (demo mode);
+        * the chain does not run mechanism 1 yet (the count is below 2 or
+          unreadable: submitting to a mechanism that does not exist is
+          rejected, and the pool reports it as a rate limit);
+        * mechanism 1 was set less than the weights rate limit ago, or reading
+          that raised or timed out (a value the SDK cannot provide, None, is
+          left to the chain instead). The vector does not depend on the round,
+          so the one set then stands; _set_weights_direct would instead sleep
+          up to 2 min per retry inside this round's finalization, and a
+          100-block limit outlasts every retry anyway;
+        * the metagraph sync failed. A UID taken from the last good view may
+          have changed hands since -- SN107 is full, so a deregistered
+          treasury's UID goes straight to a new miner -- and paying it is the
+          opposite of the burn asked for. Skipping keeps the previous vector,
+          which the chain masks for any UID registered after it was set;
+        * a burn is needed but the synced metagraph carries no subnet owner
+          hotkey, or it is not among the UIDs (paying a registered treasury does not need it).
+        """
+        try:
+            if not getattr(self, "is_registered", False):
+                bt.logging.info("IM2: skipping on-chain set_weights — not registered (demo mode)")
+                return False
+
+            netuid = self.config.netuid
+            try:
+                mechanism_count = await asyncio.wait_for(
+                    asyncio.to_thread(bt_compat.get_mechanism_count, self.subtensor, netuid),
+                    timeout=OWNER_SYNC_TIMEOUT_SECONDS,
+                )
+            except asyncio.TimeoutError:
+                bt.logging.warning(
+                    f"IM2: mechanism count read timed out after "
+                    f"{OWNER_SYNC_TIMEOUT_SECONDS}s — skipping IM2"
+                )
+                return False
+            if mechanism_count is None:
+                bt.logging.info(
+                    "IM2 not live on chain: this SDK cannot read the mechanism "
+                    "count — skipping IM2"
+                )
+                return False
+            if int(mechanism_count) <= im2_weights.IM2_MECHID:
+                bt.logging.info(
+                    f"IM2 not live on chain: netuid {netuid} runs "
+                    f"{mechanism_count} mechanism(s) — skipping IM2"
+                )
+                return False
+            if int(mechanism_count) > im2_weights.IM2_MECHID + 1:
+                # Logged, never acted on: there is no policy for them, and
+                # nothing is submitted for any mechanism id above 1.
+                bt.logging.warning(
+                    f"netuid {netuid} runs {mechanism_count} mechanisms; "
+                    f"mechanisms >= {im2_weights.IM2_MECHID + 1} are not handled "
+                    f"by this validator and get no weights from it"
+                )
+
+            # Mechanism 1's own rate limit, checked here so a recent IM2 is a
+            # quick skip rather than _set_weights_direct's sleeping retries
+            # (see the docstring). Both reads are per mechanism / subnet-wide
+            # exactly as _set_weights_direct makes them; None (unknown) leaves
+            # the limit to the chain, as it does there.
+            def _read_mechanism_rate_limit():
+                return (
+                    bt_compat.blocks_since_last_update(
+                        self.subtensor,
+                        netuid=netuid,
+                        uid=self.my_subnet_uid,
+                        mechid=im2_weights.IM2_MECHID,
+                    ),
+                    bt_compat.weights_rate_limit(self.subtensor, netuid=netuid),
+                )
+
+            try:
+                blocks_since_last, rate_limit = await asyncio.wait_for(
+                    asyncio.to_thread(_read_mechanism_rate_limit),
+                    timeout=OWNER_SYNC_TIMEOUT_SECONDS,
+                )
+            except asyncio.TimeoutError:
+                bt.logging.warning(
+                    f"IM2: mechanism-1 rate-limit read timed out after "
+                    f"{OWNER_SYNC_TIMEOUT_SECONDS}s — skipping IM2"
+                )
+                return False
+            except Exception as exc:  # noqa: BLE001 - skip rather than sleep on it
+                bt.logging.warning(
+                    f"IM2: could not read the mechanism-1 rate limit "
+                    f"({type(exc).__name__}: {exc}) — skipping IM2"
+                )
+                return False
+            if (
+                blocks_since_last is not None
+                and rate_limit is not None
+                and blocks_since_last < rate_limit
+            ):
+                bt.logging.info(
+                    f"IM2: mechanism 1 was set {blocks_since_last} blocks ago "
+                    f"(rate limit {rate_limit}); the vector set then stands this round"
+                )
+                return False
+
+            # This round's config: finalization tags the cache with the round
+            # it fetched it for, so a cache from an earlier round is never
+            # used. get_network_config returns None while the platform is down,
+            # and a treasury cached rounds ago may since have been rotated or
+            # cleared to force a burn. With no config this round, the code
+            # default applies.
+            network_cfg = getattr(self, "_last_network_config", None)
+            if not (
+                isinstance(network_cfg, dict)
+                and getattr(self, "_network_config_round", None) == round_id
+            ):
+                network_cfg = None
+                fetched = None
+                platform_client = getattr(self, "platform_client", None)
+                if platform_client is not None:
+                    try:
+                        fetched = await platform_client.get_network_config()
+                    except Exception as exc:  # noqa: BLE001 - default applies
+                        bt.logging.debug(f"IM2: network config fetch raised: {exc}")
+                if isinstance(fetched, dict):
+                    network_cfg = fetched
+                    self._last_network_config = fetched
+                    self._network_config_round = round_id
+                else:
+                    bt.logging.warning(
+                        "IM2: network config unavailable this round; using the "
+                        "code default treasury hotkey"
+                    )
+            # An incentive_mechanisms block is authoritative, burns included;
+            # the code default only stands in for a pre-IM2 platform or no
+            # config this round. The default is read here, at call time.
+            target = im2_weights.resolve_im2_target(
+                network_cfg, default=im2_weights.DEFAULT_APP_MINERS_TREASURY_HOTKEY
+            )
+
+            # Fresh hotkeys: the treasury may have deregistered or re-registered
+            # at another UID since the last sync, and the UID must index the
+            # same view the vector is submitted against. A failed sync leaves
+            # only the last good view, so nothing is resolved from it.
+            snapshot = await self._chain_snapshot(need_owners=False)
+            if not snapshot.get("synced"):
+                bt.logging.warning(
+                    "IM2: metagraph sync failed — skipping IM2 this round rather "
+                    "than resolve the treasury UID from a stale view"
+                )
+                return False
+            hotkeys = list(snapshot.get("hotkeys") or [])
+            own_hotkey = getattr(getattr(self, "wallet", None), "hotkey", None)
+            own_hotkey = getattr(own_hotkey, "ss58_address", None)
+            own_uid = (
+                hotkeys.index(own_hotkey)
+                if own_hotkey is not None and own_hotkey in hotkeys
+                else getattr(self, "my_subnet_uid", None)
+            )
+
+            # A burn must go to the subnet owner's hotkey: the chain burns
+            # incentive only on keys the owner controls, so weight on any other
+            # UID would pay that account. The owner hotkey comes from the same
+            # metagraph sync as the UID list -- a separate read would leave a
+            # window in which the UIDs could change hands -- and is never taken
+            # from config; a platform burn_uid that points elsewhere is ignored.
+            # Paying the treasury does not need it, so its absence only blocks
+            # a burn.
+            owner_hotkey = snapshot.get("owner_hotkey")
+            burn_uid = im2_weights.resolve_burn_uid(hotkeys, owner_hotkey)
+
+            plan = im2_weights.build_im2_plan(
+                hotkeys,
+                target.treasury_hotkey,
+                own_uid=own_uid,
+                burn_uid=burn_uid if burn_uid is not None else im2_weights.IM2_BURN_UID,
+            )
+            if plan is None or (plan.target == "burn" and burn_uid is None):
+                bt.logging.error(
+                    "IM2: no verified burn recipient (subnet owner hotkey not "
+                    "found in the metagraph) — skipping IM2 this round rather "
+                    "than weight an unverified UID"
+                )
+                return False
+            if plan.target == "burn" and target.burn_uid != burn_uid:
+                bt.logging.warning(
+                    f"IM2: ignoring burn uid {target.burn_uid} from {target.source}: "
+                    f"not the subnet owner's UID; burning to uid {burn_uid}"
+                )
+            if plan.target == "treasury":
+                bt.logging.info(
+                    f"IM2: 100% -> uid {plan.uids[0]} "
+                    f"(treasury {plan.treasury_hotkey[:12]}...) [{target.source}]"
+                )
+            else:
+                # A warning: a burn withholds this validator's whole IM2 share.
+                # The source says whether the platform asked for it or the
+                # treasury could not be found.
+                named = (
+                    f", treasury {plan.treasury_hotkey[:12]}..."
+                    if plan.treasury_hotkey
+                    else ""
+                )
+                bt.logging.warning(
+                    f"IM2: burn 100% -> uid {plan.uids[0]} ({plan.reason}{named}) "
+                    f"[{target.source}]"
+                )
+
+            loop = asyncio.get_running_loop()
+            submitted = await loop.run_in_executor(
+                None,
+                self._set_weights_direct,
+                np.array(plan.uids, dtype=np.int64),
+                np.array(plan.weights, dtype=np.float32),
+                0,
+                # One attempt per round. The UID was resolved once above, and a
+                # retry after backoff could weight a UID that changed hands in
+                # between; the next round resolves the recipient afresh.
+                0,
+                im2_weights.IM2_MECHID,
+            )
+            if not submitted:
+                bt.logging.error(f"Round {round_id}: IM2 chain set_weights failed")
+                return False
+            bt.logging.info(f"Round {round_id}: IM2 weights submitted")
+            return True
+
+        except Exception as e:  # noqa: BLE001 - IM2 must never raise into IM1
+            bt.logging.error(f"Error in _set_im2_weights: {type(e).__name__}: {e}")
+            bt.logging.debug(traceback.format_exc())
+            return False
+
     def set_weights(self, weights_by_hotkey: dict = None, hotkey_to_uid: dict = None, retry_count: int = 0):
         """Set weights on the blockchain.
 
@@ -2509,7 +2783,9 @@ class Validator:
             print(f"   Weight submission error: {e}", flush=True)
             return False
 
-    def _set_weights_direct(self, uids, weights, retry_count: int = 0, max_retries: int = 3):
+    def _set_weights_direct(
+        self, uids, weights, retry_count: int = 0, max_retries: int = 3, mechid: int = 0
+    ):
         """Set weights directly with exponential-backoff retry.
 
         Args:
@@ -2517,8 +2793,16 @@ class Validator:
             weights: numpy array of weight values.
             retry_count: Current attempt number (0 = first try).
             max_retries: Maximum number of retry attempts.
+            mechid: Incentive mechanism the vector is for. 0 (IM1) makes
+                exactly the calls this always made; any other value is passed
+                to both the rate-limit read and the submission, because each
+                mechanism has its own LastUpdate and its own weights.
         """
-        print(f"\n   [Direct Mode] Submitting weights (attempt {retry_count + 1}/{max_retries + 1})...", flush=True)
+        # mechid is only passed when it is not 0, so the IM1 calls stay exactly
+        # what they were.
+        mech_kwargs = {"mechid": mechid} if mechid else {}
+        mech_label = f" (mechanism {mechid})" if mechid else ""
+        print(f"\n   [Direct Mode] Submitting weights{mech_label} (attempt {retry_count + 1}/{max_retries + 1})...", flush=True)
 
         # Get current block for version_key
         try:
@@ -2530,10 +2814,15 @@ class Validator:
 
         # Check rate limit
         try:
+            # Per mechanism: mechanism 0's LastUpdate must never gate another
+            # mechanism. For mechid > 0, None (slot unreadable) skips this
+            # pre-check and leaves the limit to the chain. The limit itself is
+            # one subnet-wide hyperparameter.
             blocks_since_last = bt_compat.blocks_since_last_update(
                 self.subtensor,
                 netuid=self.config.netuid,
                 uid=self.my_subnet_uid,
+                **mech_kwargs,
             )
             weights_rate_limit = bt_compat.weights_rate_limit(self.subtensor, netuid=self.config.netuid)
             print(f"   Blocks since last: {blocks_since_last}, Rate limit: {weights_rate_limit}", flush=True)
@@ -2555,7 +2844,7 @@ class Validator:
                     sleep_time = min(wait_seconds + 5, MAX_SLEEP_SECONDS)  # cap at 2 min
                     print(f"   Sleeping {sleep_time}s before retry...", flush=True)
                     time.sleep(sleep_time)
-                    return self._set_weights_direct(uids, weights, retry_count + 1, max_retries)
+                    return self._set_weights_direct(uids, weights, retry_count + 1, max_retries, mechid)
                 return False
         except Exception as e:
             print(f"   Rate limit check failed: {e}", flush=True)
@@ -2566,7 +2855,7 @@ class Validator:
         if not isinstance(weights, np.ndarray):
             weights = np.array(weights, dtype=np.float32)
 
-        print(f"   Calling set_weights for {len(uids)} miners...", flush=True)
+        print(f"   Calling set_weights{mech_label} for {len(uids)} miners...", flush=True)
         try:
             success, msg = bt_compat.set_weights(
                 self.subtensor,
@@ -2577,6 +2866,7 @@ class Validator:
                 wait_for_finalization=False,
                 wait_for_inclusion=True,
                 version_key=__SPEC_VERSION__,
+                **mech_kwargs,
             )
         except Exception as e:
             error_str = str(e)
@@ -2590,7 +2880,7 @@ class Validator:
                 delay = min(2 ** retry_count * 5, 60)  # 5s, 10s, 20s (cap 60s)
                 print(f"   Retrying in {delay}s (attempt {retry_count + 2}/{max_retries + 1})...", flush=True)
                 time.sleep(delay)
-                return self._set_weights_direct(uids, weights, retry_count + 1, max_retries)
+                return self._set_weights_direct(uids, weights, retry_count + 1, max_retries, mechid)
             return False
 
         if success:
@@ -2610,7 +2900,7 @@ class Validator:
                     delay = min(2 ** retry_count * 5, 60)
                     print(f"   Retrying in {delay}s (attempt {retry_count + 2}/{max_retries + 1})...", flush=True)
                     time.sleep(delay)
-                    return self._set_weights_direct(uids, weights, retry_count + 1, max_retries)
+                    return self._set_weights_direct(uids, weights, retry_count + 1, max_retries, mechid)
                 return False
 
     async def run(self):

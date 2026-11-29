@@ -529,7 +529,7 @@ The Minos Platform is a hosted service at `https://api.theminos.ai` that handles
 | `POST /v2/get-validator-state`  | Validator | Recover round score state after validator restart |
 | `POST /v2/canonical-ranking`    | Validator | Cross-validator ranking, used to break a tie at the top |
 | `POST /v2/owner-map`            | Validator | Fallback ownership map, only when `reward_normalization` is on and the chain read failed |
-| `GET /scoring/network-config`   | Both      | Reward policy and `scoring_version` — which scorer the network uses |
+| `GET /scoring/network-config`   | Both      | Reward policy, `scoring_version` (which scorer the network uses), and the incentive mechanisms (`incentive_mechanisms`, `app_miners_treasury_hotkey`) |
 | `GET /verification/task-window` | Public    | Upcoming task hashes and recently drawn rounds |
 | `GET /verification/round/{round_id}` | Public | How a round drew its task and, once it closes, its committed file hashes, the released round files, and config commitment hashes (miner commitments when that feature is enabled) |
 
@@ -602,6 +602,15 @@ Only finite scores where `0 < current_score <= 1.0` are eligible for ranking. Ro
 ### Weight Distribution
 
 Validators apply the reward policy from `/scoring/network-config` (winner-heavy pruning dust): the top eligible current-round miner receives the `winner_weight` share, eligible ranks #2 through `dust_top_n` split the remainder as ranked pruning dust with `dust_decay` geometric weighting, and `burn_rate` goes to burn. These are dynamic protocol values — **read the current numbers from `/scoring/network-config`**. If fewer dust recipients exist, the dust is renormalized across the available ranks; any weight that cannot be assigned to an eligible miner is sent to burn.
+
+**Two incentive mechanisms.** SN107 runs two incentive mechanisms that share the same 100 UIDs:
+
+| Mechanism | What it pays |
+|---|---|
+| IM1 (mechanism 0) | Variant-calling miners, by the policy above |
+| IM2 (mechanism 1) | The app miners' treasury: 100% to the UID holding `app_miners_treasury_hotkey` |
+
+Miners earn only from IM1, and nothing changes in how they are ranked. Validators set IM2 after IM1 each round; if the treasury hotkey is not registered, IM2 burns to the subnet owner's hotkey. The treasury and mechanism definitions are published in `/scoring/network-config`; the emission split between the mechanisms is set on chain by the subnet owner.
 
 Eligibility requires scoring in at least 5 of the last 20 rounds, including the current round. Miners below the participation threshold receive 0 weight until they qualify. Close current-round ties use deterministic round data from the validator/platform flow; historical scores are not part of the ranking.
 

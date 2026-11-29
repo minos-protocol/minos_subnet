@@ -1,0 +1,41 @@
+{
+  "burn_rate": 0.0,
+  "burn_uid": 0,
+  "winner_weight": 0.9,
+  "dust_top_n": 20,
+  "dust_decay": 0.8,
+  "canonical_min_validator_count": 2,
+  "canonical_min_validator_stake": 5000.0,
+  "score_grace_seconds": 60,
+  "score_finalization_delay_seconds": 5,
+  "participation_window": 20,
+  "min_participation_rounds": 5,
+  "chromosome_rotation": {
+    "mode": "strict",
+    "chr_available": [
+      20
+    ],
+    "weights": [
+      {
+        "chromosome": 20,
+        "weight": 1.0
+      }
+    ]
+  },
+  "scoring_version": "v1",
+  "config_commitment_enabled": false,
+  "config_commitment_required": false,
+  "guarded_resubmission_supported": false,
+  "reward_normalization": false,
+  "resubmission_fee_enabled": false,
+  "mechanism_count": 1,
+  "incentive_mechanisms": [
+    {
+      "mechid": 0,
+      "key": "im1",
+      "name": "Variant calling (round rewards)",
+      "policy": "round_rewards",
+      "burn_uid": 0
+    }
+  ]
+}
